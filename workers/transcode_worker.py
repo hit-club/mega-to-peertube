@@ -41,7 +41,7 @@ def transcode_worker(
             transcode_queue.task_done()
             continue
         
-        out_name = f"{base}_{target_height}p.mp4"
+        out_name = f"{base}.mp4"
         out_path = os.path.join(transcode_dir, out_name)
 
         subprocess.run([
