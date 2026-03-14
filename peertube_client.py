@@ -86,7 +86,7 @@ class PeerTubeClient:
             try:
                 with open(filepath, 'rb') as f:
                     files = {'videofile': (video_name, f, 'video/mp4')}
-                    data = {'channelId': self.channel_id, 'name': video_name}
+                    data = {'channelId': self.channel_id, 'name': video_name, 'privacy': 1}
                     logger.info(f"Uploading '{video_name}' to {url} (attempt {attempts+1})")
                     resp = self.session.post(url, files=files, data=data, timeout=timeout or self.timeout)
                 resp.raise_for_status()
