@@ -48,6 +48,7 @@ def transcode_worker(
             'ffmpeg', '-y', '-hide_banner', '-loglevel', 'info',
             '-nostats', '-i', in_path,
             '-vf', f'scale=-2:{target_height}',
+            '-af', 'loudnorm=TP=0.0', # normalize audio to 0db
             '-c:v', 'libx264', '-preset', ffmpeg_preset, '-crf', video_crf,
             '-c:a', 'aac', '-b:a', audio_bitrate,
             out_path
