@@ -7,20 +7,18 @@ from logger import logger
 
 class Mega:
     """
-    Wrapper around the MegaCMD CLI binaries on Windows.
-    Requires `mega-login`, `mega-ls`, `mega-get`, and `mega-put` on PATH.
+    Wrapper around the MEGAcmd CLI.
+    Requires `mega-login`, `mega-ls` and `mega-get` on PATH.
     Resolves each command to its full path for reliable invocation.
     """
-    def __init__(self, use_progress_bar=True):
+    def __init__(self):
         # Resolve full paths to CLI binaries
         self.login_cmd = shutil.which('mega-login')
         self.ls_cmd    = shutil.which('mega-ls')
         self.get_cmd   = shutil.which('mega-get')
-        self.put_cmd   = shutil.which('mega-put')
         for name, cmd in [('mega-login', self.login_cmd),
                           ('mega-ls', self.ls_cmd),
-                          ('mega-get', self.get_cmd),
-                          ('mega-put', self.put_cmd)]:
+                          ('mega-get', self.get_cmd)]:
             if not cmd:
                 raise RuntimeError(f"Required command '{name}' not found on PATH.")
 

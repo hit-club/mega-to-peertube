@@ -18,7 +18,7 @@ flowchart TD
   2. **Pipeline**: download → transcode → upload in parallel threads, connected by bounded queues. A stage pauses while the next one is busy (back pressure), so only a few files sit in the work folder at a time.
      - **Download** workers claim one video at a time in Directus and fetch it with `mega-get` into `WORK_DIR/downloads/<id>/`.
      - **Transcode**: H.264 (high profile, 8 bit) scaled to `TARGET_HEIGHT`, as `.mp4` with faststart. Audio is loudness normalized (`loudnorm`, -14 LUFS, -1 dB true peak) and encoded as AAC at 48 kHz. `nvenc` uses the NVIDIA GPU for decoding, scaling and encoding; `x264` runs on the CPU.
-     - **Upload** to the channel of the video's folder as a public video, named after the MEGA file without extension. The new PeerTube id, uuid and channel are written back to `archive_videos`. If the video already has a `peertube_id`, the file of that video is replaced instead (resumable upload, see [Common tasks](#common-tasks)).
+     - **Upload** to the channel of the video's folder as a public video, named after the MEGA file without extension. The new PeerTube id, uuid and channel are written back to `archive_videos`. If the video already has a `peertube_id`, the file of that video is replaced instead (see [Common tasks](#common-tasks)). Both use PeerTube's resumable upload in 64 MB chunks, so file size doesn't matter and a broken connection only repeats one chunk.
   3. When nothing is left to claim, the stages shut down one after another and the script exits.
 
 - **`archive_folders` (Directus)**: one row per MEGA folder: `name`, `mega_path`, `peertube_channel_id`, `peertube_channel` (the handle, only for reading), `enabled`, `notes`. This is the folder → channel mapping. It lives in Directus so nobody has to keep folder paths or channel ids in their `.env`.
@@ -53,7 +53,7 @@ flowchart TD
 
 - **MEGA** through [MEGAcmd](https://mega.io/cmd): `mega-ls` and `mega-get` have to be on the `PATH`. The login is kept by the MEGAcmd server, so `mega-login` only runs when there is no session yet (repeated logins can get the account locked).
 
-- **PeerTube** (`archive.hitness.club`, PeerTube 7.x): logs in with username and password (OAuth password grant) and logs in again when the token expires, so runs longer than a day keep working.
+- **PeerTube** (`archive.hitness.club`, PeerTube 7.x): logs in with username and password (OAuth password grant). It logs in again only shortly before the token expires (it's valid for a day), not for every upload, and retries the login on server errors, so a short `502` from the proxy doesn't fail an upload.
 
 ## Several people at once
 
@@ -106,18 +106,17 @@ Commands:
 
 - `python migration.py run`: sync all enabled folders, then process everything `pending`
   - `--folder "Heavy Rotation"`: only this folder (can be repeated; also works for disabled folders)
-  - `--limit 5`: claim at most 5 new videos, e.g. to try it out
+  - `--limit 5`: claim at most 5 new videos, e.g. to try it out. `--limit 0` only finishes this machine's interrupted videos
   - `--sync-only`: only update `archive_videos` from MEGA
 - `python migration.py status`: number of videos per folder and status
 - `python migration.py reconcile [--dry-run] [--refresh]`: restore the PeerTube mapping, see below
-- `python migration.py import-sqlite <state.db> --folder <name> [--dry-run]`: one-off import of a `state.db` of the old, local-only version. Rows that are already in Directus are left alone, so running it twice is harmless.
 
 ## Common tasks
 
 All of these are done in the Directus app (`cms.hitness.club`) with your own Directus login.
 
 - **Retry a failed video**: set `status` back to `pending`. Check `stage` and `error` first.
-- **Replace the file of a video that is already on PeerTube** (e.g. a better cut): put the PeerTube video id in `peertube_id` and set `status` to `pending`. Needs file replacement to be enabled by the PeerTube admin. Uses the resumable upload, so files larger than 2 GB work.
+- **Replace the file of a video that is already on PeerTube** (e.g. a better cut): put the PeerTube video id in `peertube_id` and set `status` to `pending`. Needs file replacement to be enabled by the PeerTube admin.
 - **Add a folder**: add an `archive_folders` row with the MEGA path and the channel. The channel id is shown in PeerTube or via `https://archive.hitness.club/api/v1/video-channels/<handle>`.
   - If videos of that folder are **already on PeerTube**, run `python migration.py run --folder <name> --sync-only`, then `reconcile`, and only then `run`. Otherwise everything in the folder counts as `pending` and gets uploaded a second time.
 - **Pause a folder**: set `enabled` to false.
@@ -144,15 +143,13 @@ The source names are loaded at about 3 requests per second (PeerTube allows 50 p
 
 ## Notes / limitations
 
-- **Big files fail to upload**: new videos still use the simple `POST /api/v1/videos/upload`, which fails for very large files. The four `failed` uploads of Live@TV STUDIO are 8–12 GB each. Using the resumable upload for new videos too (as file replacement already does) would fix that.
 - Only files directly in a folder are processed, not subfolders.
 - File and folder names on MEGA can change at any time; the sync follows them through `mega_handle`. A file moved into another configured folder moves with its row.
 - A video's PeerTube title is only set on upload. Renaming it on PeerTube afterwards is fine and doesn't affect anything here.
-- The two `state.db` files of the old version (`work/state.db` for Live@TV STUDIO and `heavy-rotation/state.db`) were imported into Directus on 2026-12-18 and aren't used anymore.
+- The two `state.db` files of the old version (`work/state.db` for Live@TV STUDIO and `heavy-rotation/state.db`) were imported into Directus on 2026-12-18 (`mapping = imported`) with a one-off command that has since been removed. They aren't used anymore.
 
 ## TODO
 
-- [ ] resumable upload for new videos (large files, see above)
 - [ ] description with the artist's links, genre tags
 
 ## Keeping this README up to date (for agents)

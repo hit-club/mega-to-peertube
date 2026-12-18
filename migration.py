@@ -127,12 +127,6 @@ def cmd_status(args):
         print("No videos in Directus yet")
 
 
-def cmd_import_sqlite(args):
-    from import_sqlite import import_sqlite
-    settings = load_settings()
-    import_sqlite(make_store(settings), args.db, args.folder, dry_run=args.dry_run)
-
-
 def cmd_reconcile(args):
     from reconcile import reconcile
     settings = load_settings()
@@ -153,12 +147,6 @@ def main():
 
     p = sub.add_parser("status", help="count videos per folder and status")
     p.set_defaults(func=cmd_status)
-
-    p = sub.add_parser("import-sqlite", help="one-off: copy a local state.db of the old version into Directus")
-    p.add_argument("db", help="path to the state.db")
-    p.add_argument("--folder", required=True, help="archive_folders name the state.db belongs to")
-    p.add_argument("--dry-run", action="store_true", help="only show what would be imported")
-    p.set_defaults(func=cmd_import_sqlite)
 
     p = sub.add_parser("reconcile", help="match PeerTube videos to their MEGA originals")
     p.add_argument("--dry-run", action="store_true", help="only write the report, change nothing in Directus")
