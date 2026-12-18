@@ -47,10 +47,10 @@ class Mega:
     
     def _ls(self, remote_path):
         """
-        Shallow list of a remote directory. Returns lines from `mega-ls --show-handles`.
+        Shallow long listing of a remote directory (`mega-ls -l --show-handles`).
         """
         remote_path = remote_path.replace("\\", "/")
-        cmd = [self.ls_cmd, '--show-handles', remote_path]
+        cmd = [self.ls_cmd, '-l', '--show-handles', remote_path]
         try:
             output = subprocess.check_output(cmd, text=True, encoding='utf-8', errors='replace')
             return output.splitlines()
@@ -59,46 +59,38 @@ class Mega:
                 return []  # Not a directory
             raise
 
+    # FLAGS VERS SIZE DATE TIME HANDLE NAME, e.g.
+    # ----    1   2685307153 29Oct2026 21:09:43 H:KZ51yLQT 13 Year Cicada-live@TV-STUDIO-2026-10-29.mp4
+    # d---    -            - 28Nov2021 15:48:02 H:CFhjHKCT 01 Archiv
+    _LINE = re.compile(
+        r"^(?P<flags>\S{4})\s+\S+\s+(?P<size>\d+|-)\s+\S+\s+\S+\s+H:(?P<h>\S+)\s(?P<name>.+)$"
+    )
 
-    def get_nodes(self, remote_path):
+    def list_folder(self, remote_path):
         """
-        List immediate contents of a remote directory.
-        Returns a dict mapping handle -> node with keys:
-        'h': handle, 'path': full path, 't': type (1=folder,0=file),
-        'p': parent path, 'name': name
+        Immediate contents of a remote directory as a list of dicts:
+        'handle', 'name', 'path', 'size' (bytes, None for folders), 'is_folder'.
         """
-        pattern = re.compile(r"^(?P<name>.+?)\s+<H:(?P<h>\w+)>$")
-        file_pattern = re.compile(r".+\.[a-zA-Z0-9]{1,5}$")
-        
-        nodes = {}
+        remote_path = remote_path.replace("\\", "/").rstrip("/")
+        entries = []
         for line in self._ls(remote_path):
-            m = pattern.match(line.strip())
+            m = self._LINE.match(line.rstrip("\r\n"))
             if not m:
-                continue
-            name = m.group('name')
-            handle = m.group('h')
-            fullpath = os.path.join(remote_path, name).replace("\\", "/")
-            is_file = file_pattern.match(name) is not None
-            nodes[handle] = {
-                'h': handle,
-                'path': fullpath,
-                't': 0 if is_file else 1,
-                'p': remote_path,
-                'name': name
-            }
-        return nodes
+                continue  # header lines
+            is_folder = m.group('flags').startswith('d')
+            entries.append({
+                'handle': m.group('h'),
+                'name': m.group('name'),
+                'path': f"{remote_path}/{m.group('name')}",
+                'size': None if is_folder or m.group('size') == '-' else int(m.group('size')),
+                'is_folder': is_folder,
+            })
+        return entries
 
-    def download(self, node, dest_path=None):
+    def download(self, remote_path, dest_dir):
         """
-        Download a file or folder via mega-get. Accepts a handle or node dict.
-        Returns the local filename.
+        Download a remote file into dest_dir via mega-get. Returns the local file path.
         """
-        handle = node['path'] if isinstance(node, dict) else node
-        cmd = [self.get_cmd, handle]
-        if dest_path:
-            dest_path.replace("\\", "/")
-            cmd.append(dest_path)
-        subprocess.run(cmd, check=True)
-        filename = os.path.basename(node['path']) if isinstance(node, dict) else handle
-        return os.path.join(dest_path or '.', filename)
-    
+        dest_dir = dest_dir.replace("\\", "/")
+        subprocess.run([self.get_cmd, remote_path, dest_dir], check=True)
+        return os.path.join(dest_dir, os.path.basename(remote_path))

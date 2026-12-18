@@ -1,52 +1,57 @@
 import os
-from pathlib import Path
-
-from peertube_client import PeerTubeClient
-from sqlite3 import Connection
+import shutil
 from queue import Queue
 
+from archive_store import ArchiveStore
+from config import Settings
 from logger import logger
-from util import to_relative_posix_path
+from peertube_client import PeerTubeClient
+from workers.transcode_worker import transcoded_path
+
 
 def upload_worker(
+    store: ArchiveStore,
+    settings: Settings,
+    peertube: PeerTubeClient,
     upload_queue: Queue,
-    db: Connection,
-    peertube_client: PeerTubeClient,
-    transcode_dir
 ):
+    """
+    Uploads transcoded videos to the PeerTube channel of their folder and stores the
+    new PeerTube id in Directus. If the video already has a peertube_id, the file of
+    that video is replaced instead.
+    """
     while True:
-        job = upload_queue.get()
-        if job is None:
+        video = upload_queue.get()
+        if video is None:  # sentinel to shut down
             upload_queue.task_done()
             break
 
-        file_id, file_name = job
-        fpath = to_relative_posix_path(os.path.join(transcode_dir, file_name))
-        logger.info(f'Received upload job for file {fpath}')
-        name = Path(file_name).stem
-
-        # set when an already published video should get a new file instead of a new upload
-        (peertube_id,) = db.execute(
-            "SELECT peertube_id FROM videos WHERE file_id=?", (file_id,)
-        ).fetchone()
-
+        fpath = transcoded_path(settings, video)
         try:
-            if peertube_id:
-                peertube_client.replace_file(peertube_id, fpath, timeout=900)
-            else:
-                peertube_client.upload_file(filepath=fpath, name=name, timeout=900)
-        except Exception as e:
-            # keep the file and move on; a crashed worker would stall the whole pipeline
-            logger.error(f'Upload failed for {fpath}: {e}')
-            db.execute(
-                "UPDATE videos SET status='upload_failed' WHERE file_id=?", (file_id,)
-            )
-            db.commit()
-        else:
-            os.remove(fpath)
-            db.execute(
-                "UPDATE videos SET status='uploaded' WHERE file_id=?", (file_id,)
-            )
-            db.commit()
+            # read again: the claim may have been taken over, or someone set a
+            # peertube_id in Directus in the meantime
+            current = store.still_mine(video["id"])
+            if not current:
+                logger.warning(f"No longer claimed by {settings.worker_name}, not uploading {fpath}")
+                continue
 
-        upload_queue.task_done()
+            name = os.path.splitext(video["mega_filename"])[0]
+            folder = video["folder"]
+            if current["peertube_id"]:
+                peertube.replace_file(current["peertube_id"], fpath, timeout=900)
+                store.update_video(video["id"], {"status": "uploaded", "stage": None, "error": None})
+            else:
+                created = peertube.upload_file(fpath, folder["peertube_channel_id"], name=name, timeout=900)
+                store.mark_uploaded(video["id"], created["id"], created["uuid"],
+                                    folder["peertube_channel_id"], folder["peertube_channel"],
+                                    mapping="upload")
+        except Exception as e:
+            # move on; a crashed worker would stall the whole pipeline
+            logger.error(f"Upload failed for {fpath}: {e}")
+            try:
+                store.mark_failed(video["id"], "upload", e)
+            except Exception as e2:
+                logger.error(f"Could not mark {video['id']} as failed: {e2}")
+        finally:
+            shutil.rmtree(os.path.dirname(fpath), ignore_errors=True)
+            upload_queue.task_done()
