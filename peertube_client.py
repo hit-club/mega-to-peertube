@@ -1,7 +1,8 @@
 import os
 import time
 import requests
-from requests.exceptions import SSLError
+from urllib.parse import urljoin
+from requests.exceptions import SSLError, ConnectionError
 from dotenv import load_dotenv
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
@@ -100,6 +101,64 @@ class PeerTubeClient:
                 backoff = self.backoff_factor * (2 ** (attempts - 1))
                 logger.warning(f"SSL error on upload: {e}. Retrying in {backoff}s...")
                 time.sleep(backoff)
+
+    def replace_file(self, video_id, filepath, timeout=None, chunk_size=64 * 1024 * 1024):
+        """
+        Replace the file of an existing video (PeerTube >= 6.0, has to be enabled by the admin).
+        Uses the resumable protocol, so files larger than 2GB work as well.
+        """
+        if not os.path.isfile(filepath):
+            raise FileNotFoundError(f"File not found: {filepath}")
+        size = os.path.getsize(filepath)
+        url = f"{self.base_url}/api/v1/videos/{video_id}/source/replace-resumable"
+
+        resp = self.session.post(
+            url,
+            json={'filename': os.path.basename(filepath)},
+            headers={'X-Upload-Content-Length': str(size), 'X-Upload-Content-Type': 'video/mp4'},
+            timeout=self.timeout,
+        )
+        resp.raise_for_status()
+        # Location may be protocol relative
+        upload_url = urljoin(url, resp.headers['Location'])
+        logger.info(f"Replacing file of video {video_id} with {filepath} ({size} bytes)")
+
+        offset = 0
+        attempts = 0
+        with open(filepath, 'rb') as f:
+            while True:
+                f.seek(offset)
+                chunk = f.read(chunk_size)
+                end = offset + len(chunk) - 1
+                try:
+                    resp = self.session.put(
+                        upload_url,
+                        data=chunk,
+                        headers={
+                            'Content-Type': 'application/octet-stream',
+                            'Content-Range': f"bytes {offset}-{end}/{size}",
+                        },
+                        timeout=timeout or self.timeout,
+                    )
+                except (SSLError, ConnectionError) as e:
+                    attempts += 1
+                    if attempts > self.max_ssl_retries:
+                        logger.error(f"Max retries exceeded replacing video {video_id}")
+                        raise
+                    backoff = self.backoff_factor * (2 ** (attempts - 1))
+                    logger.warning(f"Error on chunk upload: {e}. Retrying in {backoff}s...")
+                    time.sleep(backoff)
+                    continue
+
+                if resp.status_code == 308:
+                    # server reports what it has received so far, e.g. "bytes=0-262143"
+                    received = resp.headers.get('Range')
+                    offset = int(received.split('-')[1]) + 1 if received else end + 1
+                    attempts = 0
+                    continue
+                resp.raise_for_status()
+                logger.info(f"Replace completed: video {video_id}")
+                return
 
 # CLI test
 if __name__ == "__main__":

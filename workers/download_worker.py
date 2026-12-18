@@ -1,11 +1,9 @@
 import os
-import queue
-import time
 from pathlib import PureWindowsPath
 from dotenv import load_dotenv
 
 from mega_wrapper import Mega
-from sqlite3 import Cursor, Connection
+from sqlite3 import Connection
 from queue import Queue
 from logger import logger
 
@@ -18,22 +16,16 @@ def download_worker(
     download_queue: Queue,
     transcode_queue: Queue,
     transcode_enabled: bool,
-    cursor: Cursor, 
     db: Connection, 
     mega: Mega, 
 ):
     """
     Worker that downloads files from Mega into DOWNLOAD_DIR.
+    Blocks on the bounded transcode_queue when transcoding falls behind.
     """
     while True:
-        # stall if more than one file already in download_dir
-        while len(os.listdir(DOWNLOAD_DIR)) > 1:
-            logger.debug('Download worker stalling')
-            time.sleep(1)
-
         job = download_queue.get()
         if job is None:                      # sentinel to shutdown
-            transcode_queue.put(None) # for transcode worker sentinel
             download_queue.task_done()
             break
 
@@ -41,10 +33,10 @@ def download_worker(
         logger.info(f'Received download job for {filename}')
         # download to local directory
         mega.download(filepath, DOWNLOAD_DIR)
-        cursor.execute(
+        db.execute(
             "UPDATE videos SET status='downloaded' WHERE file_id=?", (file_id,)
         )
         db.commit()
         if transcode_enabled:
-            transcode_queue.put((file_id, filename))
+            transcode_queue.put((file_id, filename))  # blocks while queue is full
         download_queue.task_done()

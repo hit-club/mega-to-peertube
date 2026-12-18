@@ -16,7 +16,6 @@ from logger import logger
 
 # Globals set in init()
 db = None
-c = None
 mega = None
 pt = None
 
@@ -29,6 +28,8 @@ TRANSCODE_WORKERS = 1
 UPLOAD_WORKERS = 1
 DOWNLOAD_DIR = ''
 TRANSCODE_DIR = ''
+TRANSCODE_QUEUE_SIZE = 1
+UPLOAD_QUEUE_SIZE = 1
 
 # Queues
 download_queue = queue.Queue()
@@ -40,6 +41,7 @@ def init_env_and_clients():
     global DOWNLOAD_ENABLED, TRANSCODING_ENABLED, UPLOAD_ENABLED
     global DOWNLOAD_WORKERS, TRANSCODE_WORKERS, UPLOAD_WORKERS
     global DOWNLOAD_DIR, TRANSCODE_DIR
+    global TRANSCODE_QUEUE_SIZE, UPLOAD_QUEUE_SIZE
     global mega, pt
 
     load_dotenv(override=True)
@@ -50,6 +52,10 @@ def init_env_and_clients():
     DOWNLOAD_WORKERS    = int(os.getenv("DOWNLOAD_WORKERS", "2"))
     TRANSCODE_WORKERS   = int(os.getenv("TRANSCODE_WORKERS", "2"))
     UPLOAD_WORKERS      = int(os.getenv("UPLOAD_WORKERS", "2"))
+
+    # max finished jobs waiting for the next stage before the previous stage blocks
+    TRANSCODE_QUEUE_SIZE = int(os.getenv("TRANSCODE_QUEUE_SIZE", "1"))
+    UPLOAD_QUEUE_SIZE    = int(os.getenv("UPLOAD_QUEUE_SIZE", "1"))
 
     work_dir = os.getenv("WORK_DIR", "./work")
     DOWNLOAD_DIR  = to_relative_posix_path(os.path.join(work_dir, "downloads"))
@@ -64,12 +70,11 @@ def init_env_and_clients():
 
 
 def init_db():
-    global db, c
+    global db
     db_path = os.getenv("DB_PATH", os.path.join(os.getenv("WORK_DIR", "./work"), "state.db"))
     os.makedirs(os.path.dirname(db_path), exist_ok=True)
     db = sqlite3.connect(db_path, check_same_thread=False)
-    c = db.cursor()
-    c.execute("""
+    db.execute("""
         CREATE TABLE IF NOT EXISTS videos (
             file_id TEXT PRIMARY KEY,
             filename TEXT,
@@ -77,6 +82,10 @@ def init_db():
             status TEXT
         )
     """)
+    # PeerTube video whose file gets replaced on upload (instead of creating a new video)
+    columns = [row[1] for row in db.execute("PRAGMA table_info(videos)")]
+    if 'peertube_id' not in columns:
+        db.execute("ALTER TABLE videos ADD COLUMN peertube_id INTEGER")
     db.commit()
 
 
@@ -85,8 +94,8 @@ def seed_db_from_mega(mega: Mega):
     nodes = mega.get_nodes(path)
     for n in nodes.values():
         if n['t'] == 0:
-            c.execute(
-                "INSERT OR IGNORE INTO videos VALUES (?, ?, ?, ?)",
+            db.execute(
+                "INSERT OR IGNORE INTO videos (file_id, filename, filepath, status) VALUES (?, ?, ?, ?)",
                 (n['h'], n['name'], n['path'], 'pending')
             )
     db.commit()
@@ -95,48 +104,47 @@ def seed_db_from_mega(mega: Mega):
 def init_queues():
     global download_queue, transcode_queue, upload_queue
 
-    # initialize queues with their parallelism limits
+    # bounded queues give back pressure: a stage blocks on put() while the next one is busy
     download_queue  = queue.Queue()
-    transcode_queue = queue.Queue()
-    upload_queue    = queue.Queue()
+    transcode_queue = queue.Queue(maxsize=TRANSCODE_QUEUE_SIZE)
+    upload_queue    = queue.Queue(maxsize=UPLOAD_QUEUE_SIZE)
 
     # seed download_queue with all videos still pending
-    for file_id, filename, filepath, status in c.execute(
-        "SELECT file_id, filename, filepath, status FROM videos"
-    ):
-        if status == 'pending':
-            download_queue.put((file_id, filename, filepath))
-    download_queue.put(None) # for sentinel in download worker to exit after everything is done
+    for file_id, filename, filepath in db.execute(
+        "SELECT file_id, filename, filepath FROM videos WHERE status = 'pending'"
+    ).fetchall():
+        download_queue.put((file_id, filename, filepath))
     logger.info(f'Download queue size: {download_queue.qsize()}')
-    # if you’re doing transcoding, seed transcode_queue with already-downloaded items
-    if TRANSCODING_ENABLED:
-        for file_id, filename, status in c.execute(
-            "SELECT file_id, filename, status FROM videos WHERE status = 'downloaded'"
-        ):
-            transcode_queue.put((file_id, filename))
-    logger.info(f'Transcode queue size: {transcode_queue.qsize()}')
-    # if you’re doing uploads, seed upload_queue with already-transcoded items
-    if UPLOAD_ENABLED:
-        for file_id, filename, status in c.execute(
-            "SELECT file_id, filename, status FROM videos WHERE status = 'transcoded'"
-        ):
-            upload_queue.put((file_id, filename))
-    logger.info(f'Upload queue size: {upload_queue.qsize()}')
+
+
+def load_unfinished_jobs():
+    """
+    Read items left over from a previous run. Has to happen before the workers
+    start so jobs that change status in the meantime aren't queued twice.
+    """
+    to_upload = db.execute(
+        "SELECT file_id, filename FROM videos WHERE status = 'transcoded'"
+    ).fetchall() if UPLOAD_ENABLED else []
+    to_transcode = db.execute(
+        "SELECT file_id, filename FROM videos WHERE status = 'downloaded'"
+    ).fetchall() if TRANSCODING_ENABLED else []
+    logger.info(f'Unfinished jobs: {len(to_transcode)} to transcode, {len(to_upload)} to upload')
+    return to_transcode, to_upload
 
 
 def start_workers(mega, pt):
-    threads = []
+    threads = {'download': [], 'transcode': [], 'upload': []}
 
     if DOWNLOAD_ENABLED:
         for _ in range(DOWNLOAD_WORKERS):
             t = threading.Thread(
                 target=download_worker,
                 args=(download_queue, transcode_queue, 
-                      TRANSCODING_ENABLED, c, db, mega),
+                      TRANSCODING_ENABLED, db, mega),
                 daemon=True
             )
             t.start()
-            threads.append(t)
+            threads['download'].append(t)
 
     if TRANSCODING_ENABLED:
         for _ in range(TRANSCODE_WORKERS):
@@ -145,7 +153,6 @@ def start_workers(mega, pt):
                 args=(
                     transcode_queue,
                     upload_queue,
-                    c,
                     db,
                     DOWNLOAD_DIR,
                     TRANSCODE_DIR,
@@ -158,19 +165,27 @@ def start_workers(mega, pt):
                 daemon=True
             )
             t.start()
-            threads.append(t)
+            threads['transcode'].append(t)
 
     if UPLOAD_ENABLED:
         for _ in range(UPLOAD_WORKERS):
             t = threading.Thread(
                 target=upload_worker,
-                args=(upload_queue, c, db, pt, TRANSCODE_DIR),
+                args=(upload_queue, db, pt, TRANSCODE_DIR),
                 daemon=True
             )
             t.start()
-            threads.append(t)
+            threads['upload'].append(t)
 
     return threads
+
+
+def stop_stage(q, workers):
+    # one sentinel per worker, then wait until the stage is fully drained
+    for _ in workers:
+        q.put(None)
+    for t in workers:
+        t.join()
 
 
 def main():
@@ -178,12 +193,19 @@ def main():
     init_db()
     seed_db_from_mega(mega_client)
     init_queues()
+    to_transcode, to_upload = load_unfinished_jobs()
 
     threads = start_workers(mega_client, peertube_client)
+    # bounded queues block until there is room, so this only works with running workers
+    for job in to_upload:
+        upload_queue.put(job)
+    for job in to_transcode:
+        transcode_queue.put(job)
 
-    # join on download only; transcode/upload can keep chaining
-    for t in threads:
-        t.join()
+    # shut down stage by stage so downstream workers only stop once upstream is done
+    stop_stage(download_queue, threads['download'])
+    stop_stage(transcode_queue, threads['transcode'])
+    stop_stage(upload_queue, threads['upload'])
     logger.info("All tasks completed.")
 
 
