@@ -1,0 +1,4 @@
+# only needed for archive_videos.subtitles = burn_en (see README, "Subtitles")
+faster-whisper>=1.1
+nvidia-cublas-cu12
+nvidia-cudnn-cu12==9.*

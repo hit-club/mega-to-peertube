@@ -7,6 +7,7 @@ flowchart TD
     M[("MEGA folders")] -- "MEGAcmd: list + download" --> R["migration.py<br/>(your computer)"]
     D[("Directus cms.hitness.club<br/>archive_folders, archive_videos")] <-- "claim videos, status, peertube_id" --> R
     R -- "ffmpeg: 720p H.264, loudnorm" --> R
+    R -- "only subtitles = burn_en: Whisper + claude -p" --> R
     R -- "upload / replace file" --> P["PeerTube<br/>archive.hitness.club"]
     A["People in the Directus app"] -- "add folders, retry, fix mappings" --> D
 ```
@@ -17,7 +18,7 @@ flowchart TD
   1. **Sync**: lists every enabled folder on MEGA and brings `archive_videos` in line. New files are added as `pending` (non-video files right away as `skipped`), renamed files updated, and files that are gone from MEGA marked `missing`. If MEGA lists no files at all, nothing is marked missing, because that is more likely a MEGA problem than an emptied folder.
   2. **Pipeline**: download → transcode → upload in parallel threads, connected by bounded queues. A stage pauses while the next one is busy (back pressure), so only a few files sit in the work folder at a time.
      - **Download** workers claim one video at a time in Directus and fetch it with `mega-get` into `WORK_DIR/downloads/<id>/`.
-     - **Transcode**: H.264 (high profile, 8 bit) scaled to `TARGET_HEIGHT`, as `.mp4` with faststart. Audio is loudness normalized (`loudnorm`, -14 LUFS, -1 dB true peak) and encoded as AAC at 48 kHz. `nvenc` uses the NVIDIA GPU for decoding, scaling and encoding; `x264` runs on the CPU.
+     - **Transcode**: H.264 (high profile, 8 bit) scaled to `TARGET_HEIGHT`, as `.mp4` with faststart. Audio is loudness normalized (`loudnorm`, -14 LUFS, -1 dB true peak) and encoded as AAC at 48 kHz. `nvenc` uses the NVIDIA GPU for decoding, scaling and encoding; `x264` runs on the CPU. For videos with `subtitles = burn_en`, English subtitles are made first and burned into the picture, see [Subtitles](#subtitles).
      - **Upload** to the channel of the video's folder as a public video, named after the MEGA file without extension. The new PeerTube id, uuid and channel are written back to `archive_videos`. If the video already has a `peertube_id`, the file of that video is replaced instead (see [Common tasks](#common-tasks)). Both use PeerTube's resumable upload in 64 MB chunks, so file size doesn't matter and a broken connection only repeats one chunk.
   3. When nothing is left to claim, the stages shut down one after another and the script exits.
 
@@ -36,6 +37,7 @@ flowchart TD
   | `claimed_by`, `claimed_at` | which machine (`WORKER_NAME`) works or last worked on it, and since when |
   | `peertube_id`, `peertube_uuid` | the video on PeerTube |
   | `peertube_channel_id`, `peertube_channel` | the channel the video **actually is in** on PeerTube. Usually the folder's channel, but videos can be moved on PeerTube or have been uploaded by hand |
+  | `subtitles` | `burn_en`: burn English subtitles into the video, see [Subtitles](#subtitles). Empty (default): no subtitles. Set per video by a person, because only they know what is music and what already has subtitles |
   | `mapping` | how `peertube_id` was found: `upload` (uploaded by this tool), `imported` (from the old local `state.db`), `source_filename` (exact match by `reconcile`), `suggested` (fuzzy match by `reconcile`, to be checked), `confirmed` (checked by a person) |
 
   Statuses:
@@ -54,6 +56,22 @@ flowchart TD
 - **MEGA** through [MEGAcmd](https://mega.io/cmd): `mega-ls` and `mega-get` have to be on the `PATH`. The login is kept by the MEGAcmd server, so `mega-login` only runs when there is no session yet (repeated logins can get the account locked).
 
 - **PeerTube** (`archive.hitness.club`, PeerTube 7.x): logs in with username and password (OAuth password grant). It logs in again only shortly before the token expires (it's valid for a day), not for every upload, and retries the login on server errors, so a short `502` from the proxy doesn't fail an upload.
+
+## Subtitles
+
+Talk shows, interviews and sketches get yellow English subtitles burned into the picture, so they can be followed without German and also show in the 24/7 stream (`hc_perma_stream` plays the files as they are). Music doesn't get any (lyrics transcribed by Whisper are mostly wrong), and neither do videos that already have subtitles in the picture. That's why it's a per-video field (`archive_videos.subtitles`), set by a person, not something the tool guesses.
+
+For a video with `subtitles = burn_en`, the transcode step (`subtitles.py`) first:
+
+1. **Transcribes** the downloaded file with [faster-whisper](https://github.com/SYSTRAN/faster-whisper) (`WHISPER_MODEL`, default `large-v3`, on the GPU) in the language it detects. Voice activity detection skips music and silence. Lines Whisper typically makes up over music ("Untertitel im Auftrag des ZDF", "Thanks for watching", "la la la …") are dropped.
+2. **Translates** to English with Claude Code (`claude -p`, the prompt goes in on stdin), 120 lines per call, returned as a JSON array of the same length (retried up to 3 times). English videos are not translated. No API key needed, but Claude Code has to be installed and logged in on the machine.
+3. Writes `WORK_DIR/subtitles/<id>/`: `<language>.srt` (transcript), `en.srt`, `en.ass` and `meta.json`. Lines longer than ~100 characters are split into several subtitles, timed by their length.
+4. **Burns in** `en.ass`: Arial bold, yellow (`#FFFF00`) with a black outline, bottom centre, sized for the output height. With `nvenc`, frames are decoded on the GPU, scaled and subtitled on the CPU (`scale`, `subtitles`) and encoded with NVENC again. ffmpeg runs inside the subtitle folder and gets only the file name, because Windows paths would need escaping inside the filter string.
+5. After the upload, the transcript in the original language (e.g. `de.srt`) is added to the PeerTube video as a caption track (`PUT /api/v1/videos/{id}/captions/{lang}`), which viewers can switch on. Then `WORK_DIR/subtitles/<id>/` is deleted. If adding the caption fails, the video stays uploaded and the folder stays, so the `.srt` can be added by hand.
+
+The subtitle folder survives a failed transcode, so a retry on the same machine doesn't run Whisper again. If transcribing or translating fails, the video is marked `failed` with `stage = transcode` and `error = subtitles: …`.
+
+Speed: Whisper `large-v3` runs about 11× real time on an RTX 3060 laptop GPU (int8), noticeably faster on an RTX 3090. Translating takes about half a minute per 120 lines.
 
 ## Several people at once
 
@@ -77,6 +95,10 @@ flowchart TD
 - `VIDEO_CRF`: quality; NVENC `-cq` or x264 `-crf` (lower = better quality, bigger file; default 28)
 - `FFMPEG_PRESET`: x264 preset name (`ultrafast` … `veryslow`), mapped to the NVENC presets `p1` … `p7` for `nvenc`
 - `AUDIO_BITRATE`: AAC bitrate (default `256k`)
+- `WHISPER_MODEL`: faster-whisper model for subtitles (default `large-v3`)
+- `WHISPER_DEVICE`: `cuda` (default) or `cpu`
+- `WHISPER_COMPUTE_TYPE`: `float16` (default; GPUs with ≥ 10 GB), `int8_float16` for smaller GPUs (e.g. 6 GB laptops), `int8` on the CPU
+- `CLAUDE_CLI`: the Claude Code command used to translate (default `claude`)
 - `DOWNLOAD_WORKERS`, `TRANSCODE_WORKERS`, `UPLOAD_WORKERS`: threads per stage (default 1)
 - `TRANSCODE_QUEUE_SIZE`, `UPLOAD_QUEUE_SIZE`: how many finished jobs may wait for the next stage before the previous stage pauses (default 1)
 - `LOG_LEVEL`: default `INFO`
@@ -92,6 +114,7 @@ Requirements:
 - `ffmpeg` on the `PATH`; for `VIDEO_ENCODER=nvenc` built with CUDA/NVENC, plus an NVIDIA GPU
 - [MEGAcmd](https://mega.io/cmd) on the `PATH`
 - disk space for a few videos at a time in `WORK_DIR` (single recordings are up to ~12 GB)
+- only for subtitles: `pip install -r requirements-subtitles.txt` (faster-whisper plus NVIDIA's cuBLAS/cuDNN, ~1 GB; `subtitles.py` adds their DLL folders on Windows itself), and [Claude Code](https://claude.com/claude-code) logged in. The Whisper model (~3 GB) is downloaded on first use.
 
 ```
 python -m venv .venv
@@ -120,6 +143,7 @@ All of these are done in the Directus app (`cms.hitness.club`) with your own Dir
 - **Add a folder**: add an `archive_folders` row with the MEGA path and the channel. The channel id is shown in PeerTube or via `https://archive.hitness.club/api/v1/video-channels/<handle>`.
   - If videos of that folder are **already on PeerTube**, run `python migration.py run --folder <name> --sync-only`, then `reconcile`, and only then `run`. Otherwise everything in the folder counts as `pending` and gets uploaded a second time.
 - **Pause a folder**: set `enabled` to false.
+- **Subtitles for a video**: set `subtitles` to `burn_en` while it is still `pending`. For a video that is already on PeerTube, set `burn_en` and `status = pending` (with its `peertube_id`), which replaces its file with the subtitled one.
 - **Check suggestions** from `reconcile`: filter `mapping = suggested`, compare `mega_filename` with the PeerTube video, then set `mapping` to `confirmed`. If a suggestion is wrong: clear `peertube_id`, `peertube_uuid` and the channel fields, and set `status` to what it should be.
 
 ## Restoring the mapping

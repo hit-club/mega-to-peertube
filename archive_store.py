@@ -13,7 +13,7 @@ VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".avi"}
 # what a pipeline job needs to know about a video
 JOB_FIELDS = [
     "id", "mega_handle", "mega_path", "mega_filename", "status", "stage",
-    "claimed_by", "claimed_at", "peertube_id",
+    "claimed_by", "claimed_at", "peertube_id", "subtitles",
     "folder.id", "folder.name", "folder.peertube_channel_id", "folder.peertube_channel",
 ]
 

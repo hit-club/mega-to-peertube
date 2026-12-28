@@ -7,6 +7,7 @@ from config import Settings
 from logger import logger
 from peertube_client import PeerTubeClient
 from workers.transcode_worker import transcoded_path
+import subtitles
 
 
 def upload_worker(
@@ -38,13 +39,25 @@ def upload_worker(
             name = os.path.splitext(video["mega_filename"])[0]
             folder = video["folder"]
             if current["peertube_id"]:
-                peertube.replace_file(current["peertube_id"], fpath, timeout=900)
+                peertube_id = current["peertube_id"]
+                peertube.replace_file(peertube_id, fpath, timeout=900)
                 store.update_video(video["id"], {"status": "uploaded", "stage": None, "error": None})
             else:
                 created = peertube.upload_file(fpath, folder["peertube_channel_id"], name=name, timeout=900)
+                peertube_id = created["id"]
                 store.mark_uploaded(video["id"], created["id"], created["uuid"],
                                     folder["peertube_channel_id"], folder["peertube_channel"],
                                     mapping="upload")
+            # the transcript in the original language, as a caption track to switch on
+            caption = subtitles.caption_file(settings, video)
+            if caption:
+                try:
+                    peertube.add_caption(peertube_id, *caption)
+                except Exception as e:
+                    # the video itself is fine; the .srt stays in work/subtitles to add by hand
+                    logger.error(f"Caption upload failed for {fpath}: {e}")
+                else:
+                    subtitles.cleanup(settings, video)
         except Exception as e:
             # move on; a crashed worker would stall the whole pipeline
             logger.error(f"Upload failed for {fpath}: {e}")

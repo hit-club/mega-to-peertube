@@ -135,6 +135,17 @@ class PeerTubeClient:
             filepath, f"new file of video {video_id}", timeout,
         )
 
+    def add_caption(self, video_id, language, filepath):
+        """Add or replace the caption track of a video in one language (.srt or .vtt)"""
+        self.ensure_token()
+        with open(filepath, 'rb') as f:
+            resp = self.session.put(
+                f"{self.base_url}/api/v1/videos/{video_id}/captions/{language}",
+                files={'captionfile': (os.path.basename(filepath), f, 'text/plain')},
+                timeout=self.timeout,
+            )
+        resp.raise_for_status()
+
     def _resumable_upload(self, init_url, init_json, filepath, label, timeout=None,
                           chunk_size=64 * 1024 * 1024):
         """

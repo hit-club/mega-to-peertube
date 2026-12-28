@@ -41,6 +41,12 @@ class Settings:
     ffmpeg_preset: str
     audio_bitrate: str
 
+    # subtitles (only for videos with archive_videos.subtitles = burn_en)
+    whisper_model: str
+    whisper_device: str
+    whisper_compute_type: str
+    claude_cli: str
+
     # pipeline
     download_workers: int
     transcode_workers: int
@@ -81,6 +87,10 @@ def load_settings() -> Settings:
         video_crf=os.getenv("VIDEO_CRF", "28"),
         ffmpeg_preset=os.getenv("FFMPEG_PRESET", "veryfast"),
         audio_bitrate=os.getenv("AUDIO_BITRATE", "256k"),
+        whisper_model=os.getenv("WHISPER_MODEL", "large-v3"),
+        whisper_device=os.getenv("WHISPER_DEVICE", "cuda"),
+        whisper_compute_type=os.getenv("WHISPER_COMPUTE_TYPE", "float16"),
+        claude_cli=os.getenv("CLAUDE_CLI", "claude"),
         download_workers=int(os.getenv("DOWNLOAD_WORKERS", "1")),
         transcode_workers=int(os.getenv("TRANSCODE_WORKERS", "1")),
         upload_workers=int(os.getenv("UPLOAD_WORKERS", "1")),

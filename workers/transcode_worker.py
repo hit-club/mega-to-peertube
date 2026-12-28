@@ -6,6 +6,7 @@ from queue import Queue
 from archive_store import ArchiveStore
 from config import Settings
 from logger import logger
+import subtitles
 
 # x264 preset names, mapped to the NVENC presets p1 (fastest) ... p7 (best)
 NVENC_PRESETS = {
@@ -30,11 +31,22 @@ def transcoded_path(settings: Settings, video):
     return os.path.join(settings.transcode_dir, str(video["id"]), f"{base}.mp4")
 
 
-def ffmpeg_command(settings: Settings, in_path, out_path):
-    if settings.video_encoder == "nvenc":
+def ffmpeg_command(settings: Settings, in_path, out_path, ass_file=None):
+    """ass_file: subtitles to burn in, a file name relative to ffmpeg's working directory"""
+    nvenc = settings.video_encoder == "nvenc"
+    if ass_file:
+        # burning in needs the frames in normal memory: decode on the GPU, filter on
+        # the CPU, encode on the GPU again (or all on the CPU with x264)
+        decode = ["-hwaccel", "cuda"] if nvenc else []
+        scale = f"scale=-2:{settings.target_height},subtitles={ass_file},format=yuv420p"
+    elif nvenc:
         decode = ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
         # nv12 = 8-bit 4:2:0, also forces 10-bit sources down to 8-bit
         scale = f"scale_cuda=-2:{settings.target_height}:format=nv12"
+    else:
+        decode = []
+        scale = f"scale=-2:{settings.target_height},format=yuv420p"
+    if nvenc:
         encode = [
             # H.264 instead of HEVC so phones can play it
             "-c:v", "h264_nvenc", "-profile:v", "high",
@@ -43,8 +55,6 @@ def ffmpeg_command(settings: Settings, in_path, out_path):
             "-rc", "vbr", "-cq", str(settings.video_crf), "-b:v", "0",
         ]
     else:
-        decode = []
-        scale = f"scale=-2:{settings.target_height},format=yuv420p"
         encode = [
             "-c:v", "libx264", "-profile:v", "high",
             "-preset", settings.ffmpeg_preset, "-crf", str(settings.video_crf),
@@ -81,14 +91,29 @@ def transcode_worker(
             break
 
         try:
-            in_path = download_path(settings, video)
-            out_path = transcoded_path(settings, video)
+            in_path = os.path.abspath(download_path(settings, video))
+            out_path = os.path.abspath(transcoded_path(settings, video))
             shutil.rmtree(os.path.dirname(out_path), ignore_errors=True)
             os.makedirs(os.path.dirname(out_path))
-            logger.info(f"Transcoding {in_path} ({settings.video_encoder})")
+
+            ass = None
+            if video.get("subtitles") == "burn_en":
+                try:
+                    ass = subtitles.prepare(settings, video, in_path)
+                except Exception as e:
+                    # keep the download: the next run of this machine picks it up again
+                    logger.error(f"Subtitles failed for {video['mega_filename']}: {e}")
+                    store.mark_failed(video["id"], "transcode", f"subtitles: {e}")
+                    transcode_queue.task_done()
+                    continue
+            logger.info(f"Transcoding {in_path} ({settings.video_encoder}"
+                        f"{', English subtitles burned in' if ass else ''})")
 
             result = subprocess.run(
-                ffmpeg_command(settings, in_path, out_path),
+                # run in the subtitle folder, so the subtitles filter gets a plain file
+                # name: Windows paths would need escaping inside the filter string
+                ffmpeg_command(settings, in_path, out_path, os.path.basename(ass) if ass else None),
+                cwd=os.path.dirname(ass) if ass else None,
                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                 text=True, encoding="utf-8", errors="replace",
             )
