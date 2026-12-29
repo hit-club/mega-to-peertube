@@ -20,8 +20,10 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
+from types import SimpleNamespace
 
 from config import Settings
 from logger import logger
@@ -53,6 +55,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 _model = None
 _model_lock = threading.Lock()
+_process_lock = threading.Lock()
 
 
 def subtitle_dir(settings: Settings, video):
@@ -152,6 +155,39 @@ def transcribe(settings: Settings, media_path, wav_path):
             if language is None and info.language_probability >= 0.7 and lines:
                 language = info.language
     return language or "unknown", lines
+
+
+
+def transcribe_isolated(settings: Settings, media_path, wav_path, attempts=3):
+    """
+    transcribe() in a process of its own. When RAM runs out, the native libraries abort the
+    whole process without a Python exception, which would take running downloads and uploads
+    down with it. This way it's one failed attempt, and the model's memory is free again
+    before ffmpeg starts.
+    """
+    job = {"media": os.path.abspath(media_path), "wav": os.path.abspath(wav_path),
+           "out": os.path.abspath(wav_path) + ".json",
+           "whisper_model": settings.whisper_model, "whisper_device": settings.whisper_device,
+           "whisper_compute_type": settings.whisper_compute_type}
+    error = ""
+    with _process_lock:  # one transcription at a time on the GPU
+        for attempt in range(attempts):
+            if attempt:
+                logger.warning(f"Transcription of {os.path.basename(media_path)} failed ({error}), retrying")
+                time.sleep(30)
+            if os.path.exists(job["out"]):
+                os.remove(job["out"])
+            result = subprocess.run([sys.executable, os.path.abspath(__file__), json.dumps(job)],
+                                    cwd=os.path.dirname(os.path.abspath(__file__)),
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                    text=True, encoding="utf-8", errors="replace")
+            if result.returncode == 0 and os.path.exists(job["out"]):
+                with open(job["out"], encoding="utf-8") as f:
+                    data = json.load(f)
+                os.remove(job["out"])
+                return data["language"], data["lines"]
+            error = f"exit {result.returncode & 0xFFFFFFFF:#x}: {result.stderr.strip()[-300:]}"
+    raise RuntimeError(f"Transcription failed {attempts} times, last: {error}")
 
 
 # ---------- translation
@@ -355,7 +391,7 @@ def prepare(settings: Settings, video, media_path):
     os.makedirs(d, exist_ok=True)
     wav = os.path.join(d, "audio.wav")
     logger.info(f"Transcribing {video['mega_filename']}")
-    language, lines = transcribe(settings, media_path, wav)
+    language, lines = transcribe_isolated(settings, media_path, wav)
     if os.path.exists(wav):
         os.remove(wav)
     logger.info(f"{video['mega_filename']}: language {language}, {len(lines)} lines")
@@ -392,3 +428,10 @@ def decision(settings: Settings, video):
 
 def cleanup(settings: Settings, video):
     shutil.rmtree(subtitle_dir(settings, video), ignore_errors=True)
+
+
+if __name__ == "__main__":  # started by transcribe_isolated()
+    _job = json.loads(sys.argv[1])
+    _language, _lines = transcribe(SimpleNamespace(**_job), _job["media"], _job["wav"])
+    with open(_job["out"], "w", encoding="utf-8") as _f:
+        json.dump({"language": _language, "lines": _lines}, _f, ensure_ascii=False)
