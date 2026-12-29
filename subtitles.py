@@ -68,7 +68,7 @@ def burned_subtitles(settings: Settings, video):
 def caption_file(settings: Settings, video):
     """(language, .srt path) of the transcript to upload as a PeerTube caption, or None"""
     meta = _read_meta(subtitle_dir(settings, video))
-    if not meta or not meta.get("language"):
+    if not meta or meta.get("language") in (None, "unknown"):
         return None
     path = os.path.join(subtitle_dir(settings, video), f"{meta['language']}.srt")
     return (meta["language"], path) if os.path.isfile(path) else None
@@ -113,28 +113,45 @@ def _whisper(settings: Settings):
         return _model
 
 
+# whisper computes its features for the whole file at once (~10 MB per minute of audio),
+# which fails on machines with little free RAM, so long files go in pieces
+CHUNK_S = 600
+
+
+def _duration(media_path):
+    out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", media_path],
+                         capture_output=True, text=True).stdout.strip()
+    return float(out) if out else 0.0
+
+
 def transcribe(settings: Settings, media_path, wav_path):
-    # 16 kHz mono is what whisper works with anyway, and decoding once is faster
-    subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", media_path, "-vn", "-ac", "1",
-                    "-ar", "16000", wav_path], check=True)
     model = _whisper(settings)
+    duration = _duration(media_path)
+    language, lines = None, []
     with _model_lock:  # one transcription at a time on the GPU
-        segments, info = model.transcribe(
-            wav_path, vad_filter=True, beam_size=5,
-            # stops whisper from repeating itself for minutes after a mishearing
-            condition_on_previous_text=False,
-        )
-        lines = []
-        for s in segments:
-            text = s.text.strip()
-            if not text or HALLUCINATIONS.search(text):
-                continue
-            if s.no_speech_prob > 0.6 and s.avg_logprob < -1.0:
-                continue
-            if s.compression_ratio > 2.4:  # "la la la la la ..."
-                continue
-            lines.append({"start": round(s.start, 2), "end": round(s.end, 2), "text": text})
-    return info.language, lines
+        for offset in range(0, max(int(duration), 1), CHUNK_S):
+            # 16 kHz mono is what whisper works with anyway
+            subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", str(offset), "-t", str(CHUNK_S), "-i", media_path,
+                            "-vn", "-ac", "1", "-ar", "16000", wav_path], check=True)
+            segments, info = model.transcribe(
+                wav_path, vad_filter=True, beam_size=5, language=language,
+                # stops whisper from repeating itself for minutes after a mishearing
+                condition_on_previous_text=False,
+            )
+            for seg in segments:
+                text = seg.text.strip()
+                if not text or HALLUCINATIONS.search(text):
+                    continue
+                if seg.no_speech_prob > 0.6 and seg.avg_logprob < -1.0:
+                    continue
+                if seg.compression_ratio > 2.4:  # "la la la la la ..."
+                    continue
+                lines.append({"start": round(offset + seg.start, 2), "end": round(offset + seg.end, 2), "text": text})
+            # the first piece that clearly is one language decides it for the rest, so a
+            # piece of music in between doesn't switch the subtitles to another language
+            if language is None and info.language_probability >= 0.7 and lines:
+                language = info.language
+    return language or "unknown", lines
 
 
 # ---------- translation
@@ -339,7 +356,8 @@ def prepare(settings: Settings, video, media_path):
     wav = os.path.join(d, "audio.wav")
     logger.info(f"Transcribing {video['mega_filename']}")
     language, lines = transcribe(settings, media_path, wav)
-    os.remove(wav)
+    if os.path.exists(wav):
+        os.remove(wav)
     logger.info(f"{video['mega_filename']}: language {language}, {len(lines)} lines")
 
     meta = {"language": language if lines else None, "lines": len(lines)}

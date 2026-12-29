@@ -105,8 +105,10 @@ def transcode_worker(
                         # keep the decision, so a retry or a later replace doesn't ask again
                         store.update_video(video["id"], {"subtitles": "burn_en" if found["burn"] else "none"})
                 except Exception as e:
-                    # keep the download: the next run of this machine picks it up again
+                    # like a failed transcode: the retry downloads again (possibly elsewhere);
+                    # a finished transcript in work/subtitles is reused on this machine
                     logger.error(f"Subtitles failed for {video['mega_filename']}: {e}")
+                    shutil.rmtree(os.path.dirname(in_path), ignore_errors=True)
                     store.mark_failed(video["id"], "transcode", f"subtitles: {e}")
                     transcode_queue.task_done()
                     continue
