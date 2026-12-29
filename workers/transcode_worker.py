@@ -97,9 +97,13 @@ def transcode_worker(
             os.makedirs(os.path.dirname(out_path))
 
             ass = None
-            if video.get("subtitles") == "burn_en":
+            if video.get("subtitles") in ("burn_en", "auto_en"):
                 try:
                     ass = subtitles.prepare(settings, video, in_path)
+                    found = subtitles.decision(settings, video)
+                    if video.get("subtitles") == "auto_en" and found is not None:
+                        # keep the decision, so a retry or a later replace doesn't ask again
+                        store.update_video(video["id"], {"subtitles": "burn_en" if found["burn"] else "none"})
                 except Exception as e:
                     # keep the download: the next run of this machine picks it up again
                     logger.error(f"Subtitles failed for {video['mega_filename']}: {e}")

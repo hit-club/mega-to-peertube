@@ -1,5 +1,7 @@
 """
-English subtitles for videos whose archive_videos.subtitles is "burn_en".
+English subtitles for videos whose archive_videos.subtitles is "burn_en" (always) or
+"auto_en" (only if Claude, looking at the transcript and a few frames, says it's talk
+without subtitles in the picture already, i.e. not music).
 
 1. faster-whisper transcribes the downloaded file in its own language.
 2. If that isn't English, Claude Code (`claude -p`) translates the lines.
@@ -19,6 +21,7 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 
 from config import Settings
 from logger import logger
@@ -150,15 +153,16 @@ Lines (JSON):
 """
 
 
-def _claude(prompt, settings: Settings):
+def _claude(prompt, settings: Settings, cwd=None, extra_args=()):
     exe = shutil.which(settings.claude_cli)
     if not exe:
         raise RuntimeError(f"{settings.claude_cli!r} not found: Claude Code is needed to translate subtitles")
     # the prompt goes in on stdin: a long multi-line argument doesn't survive .cmd wrappers on Windows
-    result = subprocess.run([exe, "-p", "--output-format", "text"], input=prompt,
+    result = subprocess.run([exe, "-p", "--output-format", "text", *extra_args], input=prompt, cwd=cwd,
                             capture_output=True, text=True, encoding="utf-8", timeout=900)
     if result.returncode != 0:
-        raise RuntimeError(f"claude -p failed: {result.stderr.strip()[-500:]}")
+        raise RuntimeError(f"claude -p failed (exit {result.returncode}): "
+                           f"{(result.stderr.strip() or result.stdout.strip())[-500:]}")
     return result.stdout
 
 
@@ -183,6 +187,77 @@ def translate(settings: Settings, language, lines, chunk=120):
         else:
             raise RuntimeError(f"Could not translate lines {i}-{i + len(part)}")
     return out
+
+
+# ---------- auto_en: music or talk?
+
+DECIDE_PROMPT = """You help with the video archive of Hitness Club, a DIY TV station in Leipzig. \
+Decide whether this video should get English subtitles burned in.
+
+Video file: {name}
+Length: {minutes:.0f} min. Whisper found {n} lines of speech ({words_per_min:.0f} words per minute), language {language}.
+
+Look at the frames frame1.jpg ... frame{frames}.jpg in the current folder (use the Read tool) and at the transcript excerpt below.
+
+Answer burn = false if ANY of these is true:
+- it's mostly music: a concert, live set, DJ set, band rehearsal, singing (the transcript then is mostly song lyrics, \
+  repetitive, or nonsense Whisper heard in music)
+- the frames already show subtitles or a text track burned into the picture
+- there's hardly any speech
+Answer burn = true if people mainly talk: interviews, talk show, sketches, presentations, reportage, film dialogue.
+
+Reply ONLY with JSON: {{"burn": true|false, "reason": "<max 12 words>"}}
+
+Transcript excerpt:
+{excerpt}
+"""
+
+
+def _frames(media_path, d, count=6):
+    out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", media_path],
+                         capture_output=True, text=True).stdout.strip()
+    duration = float(out) if out else 0
+    paths = []
+    for i in range(count):
+        p = os.path.join(d, f"frame{i + 1}.jpg")
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{duration * (i + 1) / (count + 1):.1f}", "-i", media_path,
+                        "-frames:v", "1", "-vf", "scale=640:-2", p])
+        if os.path.isfile(p):
+            paths.append(p)
+    return duration, paths
+
+
+def decide(settings: Settings, video, media_path, d, language, lines):
+    """auto_en: True if the video should get burned-in subtitles"""
+    if not lines:
+        return False, "no speech found"
+    duration, frames = _frames(media_path, d)
+    words = sum(len(l["text"].split()) for l in lines)
+    step = max(1, len(lines) // 60)
+    excerpt = "\n".join(f"[{l['start']:.0f}s] {l['text']}" for l in lines[::step][:80])
+    prompt = DECIDE_PROMPT.format(name=video["mega_filename"], minutes=duration / 60, n=len(lines),
+                                  words_per_min=words / max(duration / 60, 1), language=language,
+                                  frames=len(frames), excerpt=excerpt)
+    try:
+        text = ""
+        for attempt in range(3):
+            try:
+                text = _claude(prompt, settings, cwd=d, extra_args=("--allowedTools", "Read"))
+            except (RuntimeError, subprocess.TimeoutExpired) as e:
+                logger.warning(f"Subtitle decision for {video['mega_filename']} failed ({e}), retrying")
+                time.sleep(30)
+                continue
+            m = re.search(r"\{.*\}", text, re.DOTALL)
+            try:
+                result = json.loads(m.group(0)) if m else None
+            except ValueError:
+                result = None
+            if isinstance(result, dict) and isinstance(result.get("burn"), bool):
+                return result["burn"], str(result.get("reason", ""))
+        raise RuntimeError(f"no decision from Claude: {text[-300:]}")
+    finally:
+        for f in frames:
+            os.remove(f)
 
 
 # ---------- writing
@@ -251,8 +326,9 @@ def output_size(media_path, target_height):
 
 def prepare(settings: Settings, video, media_path):
     """
-    Make the subtitles for a video that wants them (archive_videos.subtitles = burn_en).
-    Returns the .ass path to burn in, or None if there's nothing to show (no speech).
+    Make the subtitles for a video that wants them (archive_videos.subtitles = burn_en or auto_en).
+    Returns the .ass path to burn in, or None if there's nothing to show (no speech, or
+    auto_en decided against it). The decision is kept in meta.json ("decision").
     """
     d = subtitle_dir(settings, video)
     meta = _read_meta(d)
@@ -267,6 +343,14 @@ def prepare(settings: Settings, video, media_path):
     logger.info(f"{video['mega_filename']}: language {language}, {len(lines)} lines")
 
     meta = {"language": language if lines else None, "lines": len(lines)}
+    if lines and video.get("subtitles") == "auto_en":
+        burn, reason = decide(settings, video, media_path, d, language, lines)
+        logger.info(f"{video['mega_filename']}: {'subtitles' if burn else 'no subtitles'} ({reason})")
+        meta["decision"] = {"burn": burn, "reason": reason}
+        if not burn:
+            # music lyrics or already subtitled: no caption track either
+            meta["language"] = None
+            lines = []
     if lines:
         write_srt(os.path.join(d, f"{language}.srt"), lines)
         if language == "en":
@@ -281,6 +365,11 @@ def prepare(settings: Settings, video, media_path):
     with open(os.path.join(d, "meta.json"), "w", encoding="utf-8") as f:
         json.dump(meta, f)
     return burned_subtitles(settings, video)
+
+
+def decision(settings: Settings, video):
+    """auto_en result from meta.json: {"burn", "reason"} or None"""
+    return (_read_meta(subtitle_dir(settings, video)) or {}).get("decision")
 
 
 def cleanup(settings: Settings, video):
