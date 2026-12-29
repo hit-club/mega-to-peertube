@@ -59,6 +59,10 @@ def ffmpeg_command(settings: Settings, in_path, out_path, ass_file=None):
             "-c:v", "libx264", "-profile:v", "high",
             "-preset", settings.ffmpeg_preset, "-crf", str(settings.video_crf),
         ]
+    if nvenc:
+        # NVDEC allows 32 surfaces and ffmpeg takes one per thread on top of the stream's own,
+        # which fails for streams with many reference frames ("Using more than 32 decode surfaces")
+        decode = ["-threads", "8", *decode]
     return [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "info", "-nostats",
         *decode,
